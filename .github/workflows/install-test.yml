@@ -49,7 +49,7 @@ jobs:
 
       - name: Unpack read-only, as SparkOS does
         run: |
-          dnf -y install --setopt=install_weak_deps=False python3   # the bare image has none; the checks below read JSON
+          dnf -y install --setopt=install_weak_deps=False python3 util-linux   # the bare image has neither: the checks read JSON, runuser is the normal user
           cd /tmp/dist && sha256sum -c SHA256SUMS.txt
           mkdir /opt/nova-src && tar -xzf /tmp/dist/nova-linux-*.tar.gz -C /opt/nova-src
           chmod -R a-w /opt/nova-src
