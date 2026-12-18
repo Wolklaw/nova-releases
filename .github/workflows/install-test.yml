@@ -1,0 +1,87 @@
+name: Install test
+
+# Checks a SuperNova release before it is published: downloads its Linux tarball and SHA256SUMS.txt, checks the checksum,
+# unpacks it in a read-only folder (as SparkOS does), installs it on Fedora 45 as a normal user with install.sh --user (which
+# ends with nova --self-test), then removes it. It works on drafts too, so run it before publishing.
+#
+# The release is made on the owner's PC by nova-assistant's linux/draft-release.sh, which starts this workflow. To run it by
+# hand: Actions > Install test > Run workflow, with the release's tag (for example v1.33.0).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release's tag, for example v1.33.0"
+        required: true
+
+permissions:
+  contents: write   # reading a draft release needs it; this workflow changes nothing
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the release's tarball and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          case "$TAG" in v[0-9]*) ;; *) echo "not a version tag: $TAG"; exit 1 ;; esac
+          mkdir dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'nova-linux-*.tar.gz' --pattern SHA256SUMS.txt
+          [ -f "dist/nova-linux-${TAG#v}.tar.gz" ] || { echo "the release has no nova-linux-${TAG#v}.tar.gz"; ls dist; exit 1; }
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+
+  install:
+    needs: fetch
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: /tmp/dist
+
+      - name: Unpack read-only, as SparkOS does
+        run: |
+          cd /tmp/dist && sha256sum -c SHA256SUMS.txt
+          mkdir /opt/nova-src && tar -xzf /tmp/dist/nova-linux-*.tar.gz -C /opt/nova-src
+          chmod -R a-w /opt/nova-src
+          python3 -c 'import json,glob; d=json.load(open(glob.glob("/opt/nova-src/nova-*/spark-app.json")[0])); assert d["updates"] == "self", d; print(d["name"], d["version"])'
+
+      - name: System packages (the tarball's own --deps-only, as root, like the SparkOS image build)
+        run: bash /opt/nova-src/nova-*/install.sh --deps-only
+
+      - name: Install for a normal user (ends with nova --self-test)
+        run: |
+          useradd -m tester
+          runuser -u tester -- bash -lc 'bash /opt/nova-src/nova-*/install.sh --user'
+          runuser -u tester -- bash -lc 'nova --version && QT_QPA_PLATFORM=offscreen nova --self-test'
+          runuser -u tester -- bash -lc 'test -f ~/.local/share/applications/dev.wolklaw.Nova.desktop'
+
+      - name: The install is about the size spark-app.json says
+        run: |
+          used=$(du -sk /home/tester/.local/share/nova-app | cut -f1)
+          said=$(python3 -c 'import json,glob; print(json.load(open(glob.glob("/opt/nova-src/nova-*/spark-app.json")[0]))["installed_size_kb"])')
+          echo "installed: $used KB, spark-app.json says $said KB"
+          [ "$used" -le $((said * 3 / 2)) ] || { echo "the install grew past 1.5x installed_size_kb: measure it again in linux/release.py"; exit 1; }
+
+      - name: Remove it again
+        run: |
+          runuser -u tester -- bash -lc 'bash /opt/nova-src/nova-*/install.sh --user --uninstall'
+          runuser -u tester -- bash -lc 'test ! -e ~/.local/bin/nova && test ! -e ~/.local/share/nova-app'
+
+      - name: A first install that fails (no network for pip) leaves nothing behind
+        run: |
+          useradd -m tester2
+          if runuser -u tester2 -- env PIP_INDEX_URL=http://127.0.0.1:9/simple PIP_RETRIES=0 PIP_TIMEOUT=1 \
+               bash -lc 'bash /opt/nova-src/nova-*/install.sh --user --no-test'; then
+            echo "the install should have failed"; exit 1
+          fi
+          runuser -u tester2 -- bash -lc 'test ! -e ~/.local/share/nova-app && test ! -e ~/.local/bin/nova &&
+            test ! -e ~/.local/share/applications/dev.wolklaw.Nova.desktop'
